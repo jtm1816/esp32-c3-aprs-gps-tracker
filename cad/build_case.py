@@ -238,7 +238,7 @@ for x,y in frame_axes:
  cutter=pocket_cutter(x,y,27.5,1,3.4)
  lid=lid.cut(cutter)
  pocket_checks.append(('OLED retaining frame',x,y,lid,cutter))
- components[f'OLED frame 4mm screw shaft {x} {y}']=cq.Workplane('XY').center(x,y).circle(1.5).extrude(screw_length).translate((0,0,26.3))
+ components[f'OLED frame 4mm screw shaft {x} {y}']=cq.Workplane('XY').center(x,y).circle(1.5).extrude(screw_length).translate((0,0,25.3))
  components[f'OLED frame screw head {x} {y}']=cq.Workplane('XY').center(x,y).circle(2.8).extrude(2.4).translate((0,0,22.9))
 for x,y in gps_holes:
  cutter=pocket_cutter(x,y,gps_pcb_z,-1,gps_screw_pocket_depth)
