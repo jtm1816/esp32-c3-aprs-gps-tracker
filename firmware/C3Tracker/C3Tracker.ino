@@ -1,0 +1,285 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <Fonts/Org_01.h>
+#include <TinyGPSPlus.h>
+#include <esp_system.h>
+#include "secrets.h"
+#ifndef APRS_CALLSIGN
+#error "Set APRS_CALLSIGN in secrets.h. Start with secrets.example.h."
+#endif
+#if __has_include("wifi_extra.h")
+#include "wifi_extra.h"
+#endif
+
+constexpr int GPS_RX_PIN = 4;
+constexpr int OLED_SDA_PIN = 6;
+constexpr int OLED_SCL_PIN = 7;
+constexpr uint32_t GPS_BAUD = 9600;
+constexpr uint32_t FIX_MAX_AGE_MS = 5000;
+constexpr uint32_t WIFI_RETRY_MS = 15000;
+constexpr uint32_t APRS_RETRY_MS = 30000;
+constexpr uint32_t APRS_HANDSHAKE_MS = 10000;
+// Keep the radio-style position report timing of the recovered tracker.
+constexpr const char* APRS_SERVER = "noam.aprs2.net";
+constexpr uint16_t APRS_PORT = 14580;
+const char* station = APRS_CALLSIGN;
+
+HardwareSerial gpsSerial(1);
+TinyGPSPlus gps;
+Adafruit_SSD1306 display(128, 64, &Wire, -1);
+WiFiClient aprs;
+struct WifiNetwork { const char* ssid; const char* password; };
+const WifiNetwork wifiNetworks[] = {
+  {WIFI_SSID, WIFI_PASSWORD},
+#if defined(WIFI_EXTRA_SSID) && defined(WIFI_EXTRA_PASSWORD)
+  {WIFI_EXTRA_SSID, WIFI_EXTRA_PASSWORD},
+#endif
+};
+constexpr size_t wifiNetworkCount = sizeof(wifiNetworks) / sizeof(wifiNetworks[0]);
+size_t wifiNetworkIndex = 0;
+bool oledReady = false;
+uint8_t oledAddress = 0;
+bool verified = false, loginSent = false, sent = false;
+bool connectAttempted = false;
+bool loginRejected = false;
+uint32_t packets = 0, lastBeacon = 0;
+long lastBeaconCourse = -1;
+uint32_t lastWifiRetry = 0, lastConnect = 0, connectedAt = 0;
+uint32_t lastDisplay = 0, lastStatus = 0, lastOledProbe = 0;
+String aprsLine;
+
+void logMessage(const char* message) {
+  if (Serial && Serial.availableForWrite() > (int)strlen(message) + 2)
+    Serial.println(message);
+}
+
+void readGps() {
+  while (gpsSerial.available()) gps.encode((char)gpsSerial.read());
+}
+
+bool freshFix() {
+  return gps.location.isValid() && gps.location.age() < FIX_MAX_AGE_MS;
+}
+
+bool freshSpeed() {
+  return gps.speed.isValid() && gps.speed.age() < FIX_MAX_AGE_MS;
+}
+
+uint32_t beaconInterval() {
+  if (!freshSpeed()) return 30000;
+  const double mph = gps.speed.mph();
+  if (mph <= 10.0) return 30000;
+  if (mph >= 60.0) return 10000;
+  return (uint32_t)lround(30000.0 - (mph - 10.0) * 400.0);
+}
+
+String coordinate(double value, bool latitude) {
+  const long hundredths = lround(fabs(value) * 6000.0);
+  const int degrees = hundredths / 6000;
+  const int minutes = (hundredths % 6000) / 100;
+  const int fraction = hundredths % 100;
+  char buffer[20];
+  snprintf(buffer, sizeof(buffer), latitude ? "%02d%02d.%02d%c" : "%03d%02d.%02d%c",
+           degrees, minutes, fraction,
+           latitude ? (value < 0 ? 'S' : 'N') : (value < 0 ? 'W' : 'E'));
+  return String(buffer);
+}
+
+void startWifiAttempt() {
+  lastWifiRetry = millis();
+  WiFi.begin(wifiNetworks[wifiNetworkIndex].ssid, wifiNetworks[wifiNetworkIndex].password);
+}
+
+void closeAprs() {
+  aprs.stop();
+  verified = false;
+  loginSent = false;
+  aprsLine = "";
+}
+
+void handleAprsLine() {
+  if (!loginSent && aprsLine.startsWith("#")) {
+    aprs.printf("user %s pass %s vers TenstarGPS 1.0\r\n", station, APRS_PASSCODE);
+    loginSent = true;
+    logMessage("APRS login sent; awaiting verification");
+  } else if (loginSent && aprsLine.startsWith("# logresp ")) {
+    // Match a complete login identity and the verified token, not 'unverified'.
+    const String prefix = String("# logresp ") + station + " verified";
+    const size_t end = prefix.length();
+    verified = aprsLine.startsWith(prefix) &&
+               (aprsLine.length() == end || aprsLine[end] == ',' || aprsLine[end] == ' ');
+    loginRejected = !verified;
+    logMessage(verified ? "APRS login VERIFIED" : "APRS login rejected; reporting disabled");
+    if (!verified) closeAprs();
+  }
+}
+
+void serviceNetwork(uint32_t now) {
+  if (WiFi.status() != WL_CONNECTED) {
+    if (aprs.connected() || verified) closeAprs();
+    if (now - lastWifiRetry >= WIFI_RETRY_MS) {
+      WiFi.disconnect();
+      wifiNetworkIndex = (wifiNetworkIndex + 1) % wifiNetworkCount;
+      startWifiAttempt();
+    }
+    return;
+  }
+  if (!aprs.connected()) {
+    verified = false;
+    loginSent = false;
+    if (!connectAttempted || now - lastConnect >= APRS_RETRY_MS) {
+      connectAttempted = true;
+      lastConnect = now;
+      loginRejected = false;
+      aprsLine = "";
+      aprs.setTimeout(100);
+      // Bound TCP connection time; the larger GPS buffer preserves arriving NMEA.
+      if (aprs.connect(APRS_SERVER, APRS_PORT, 1500)) {
+        aprs.setNoDelay(true);
+        connectedAt = millis();
+        logMessage("APRS TCP connected; awaiting banner");
+      } else logMessage("APRS connection failed; retrying in 30s");
+    }
+    return;
+  }
+  while (aprs.available()) {
+    const char c = (char)aprs.read();
+    if (c == '\n') {
+      handleAprsLine();
+      aprsLine = "";
+    } else if (c != '\r') {
+      if (aprsLine.length() < 512) aprsLine += c;
+      else { closeAprs(); break; }
+    }
+  }
+  if (aprs.connected() && !verified && millis() - connectedAt >= APRS_HANDSHAKE_MS) {
+    closeAprs();
+    logMessage("APRS verification timeout; reporting disabled");
+  }
+}
+
+void sendPosition(uint32_t now) {
+  if (!verified || !aprs.connected() || !freshFix()) return;
+  const bool motionFresh = freshSpeed() && gps.course.isValid() &&
+                           gps.course.age() < FIX_MAX_AGE_MS;
+  const long course = motionFresh && gps.speed.mph() >= 1.0
+                      ? (long)(gps.course.value() % 36000UL) : -1;
+  long turnAngle = course >= 0 && lastBeaconCourse >= 0
+                   ? labs(course - lastBeaconCourse) : 0;
+  turnAngle = min(turnAngle, 36000L - turnAngle);
+  const bool turnDue = course >= 0 && lastBeaconCourse >= 0 && turnAngle > 1000;
+  if (sent && !turnDue && now - lastBeacon < beaconInterval()) return;
+  String packet = String(station) + ">APRS,TCPIP*:!" + coordinate(gps.location.lat(), true)
+                  + "/" + coordinate(gps.location.lng(), false) + ">";
+  if (motionFresh) {
+    char motion[12];
+    const int packetCourse = ((int)lround(gps.course.deg())) % 360;
+    snprintf(motion, sizeof(motion), "%03d/%03d", packetCourse,
+             constrain((int)lround(gps.speed.knots()), 0, 999));
+    packet += motion;
+  }
+  packet += " C3 GPS WiFi";
+  const String wire = packet + "\r\n";
+  if (aprs.print(wire) == wire.length()) {
+    lastBeacon = millis();
+    lastBeaconCourse = course;
+    sent = true;
+    ++packets;
+    logMessage(turnDue ? "TX: turn report written to APRS-IS" : "TX: timed report written to APRS-IS");
+  } else {
+    closeAprs();
+    logMessage("TX failed; APRS connection closed");
+  }
+}
+
+void tryOled() {
+  lastOledProbe = millis();
+  for (uint8_t addr : {0x3C, 0x3D}) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() != 0) continue;
+    oledAddress = addr;
+    oledReady = display.begin(SSD1306_SWITCHCAPVCC, addr, false, false);
+    if (oledReady) {
+      display.clearDisplay();
+      display.setTextSize(1);
+      display.setFont(&Org_01);
+      display.setTextColor(SSD1306_WHITE);
+      display.setTextWrap(false);
+      display.display();
+      logMessage("SSD1306 initialized (I2C device acknowledged)");
+    }
+    break;
+  }
+}
+
+void displayRow(int y, const String& text) {
+  if (y < 16) {
+    // Compact status text stays entirely in the fixed yellow band.
+    display.setFont(&Org_01);
+    display.setCursor(0, y + 4);
+  } else {
+    // Larger standard 5x7 glyphs use the available blue area.
+    display.setFont(nullptr);
+    display.setCursor(0, y);
+  }
+  display.print(text);
+}
+
+void drawMain(uint32_t now) {
+  if (!oledReady) return;
+  display.clearDisplay();
+  // The OLED's yellow band is fixed to rows 0-15, not software-colored.
+  displayRow(0, WiFi.status() == WL_CONNECTED ? "WiFi: Connected" : "WiFi: Connecting");
+  displayRow(8, verified ? "APRS: Verified" : (loginRejected ? "APRS: Login rejected" :
+                  (aprs.connected() ? "APRS: Connecting" : "APRS: Offline")));
+  displayRow(18, freshFix() ? "GPS: Fix" : "GPS: No Fix");
+  const String sats = gps.satellites.isValid() && gps.satellites.age() < FIX_MAX_AGE_MS
+                      ? String(gps.satellites.value()) : "--";
+  display.setCursor(80, 18);
+  display.print("Sat:" + sats);
+  displayRow(30, "Sent: " + String(packets));
+  displayRow(42, sent ? "Last: " + String((now - lastBeacon) / 1000UL) + "s" : "Last: --");
+  const bool waiting = !sent || !verified || !freshFix();
+  const uint32_t interval = beaconInterval();
+  const uint32_t elapsed = now - lastBeacon;
+  const uint32_t next = elapsed >= interval ? 0 : (interval - elapsed + 999) / 1000;
+  displayRow(54, waiting ? "Next: Waiting" : "Next: " + String(next) + "s Int:" + String(interval / 1000) + "s");
+  display.display();
+}
+
+void setup() {
+  Serial.begin(115200);
+  gpsSerial.setRxBufferSize(4096);
+  gpsSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, -1);
+  Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN, 100000);
+  Wire.setTimeOut(25);
+  tryOled();
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(false);
+  startWifiAttempt();
+}
+
+void loop() {
+  readGps();
+  serviceNetwork(millis());
+  readGps();
+  const uint32_t now = millis();
+  sendPosition(now);
+  readGps();
+  if (!oledReady && now - lastOledProbe >= 5000) tryOled();
+  if (now - lastDisplay >= 1000) { lastDisplay = now; drawMain(now); }
+  if (now - lastStatus >= 5000) {
+    lastStatus = now;
+    if (Serial && Serial.availableForWrite() >= 240) {
+      Serial.printf("C3_TRACKER uptime_ms=%lu reset=%d WiFi=%s APRS=%s GPSbytes=%lu valid=%lu bad=%lu fix=%s sats=%lu sent=%lu OLED=0x%02X ready=%d networks=%u\n",
+        (unsigned long)now, (int)esp_reset_reason(),
+        WiFi.status() == WL_CONNECTED ? "connected" : "waiting", verified ? "verified" : "waiting",
+        gps.charsProcessed(), gps.passedChecksum(), gps.failedChecksum(), freshFix() ? "yes" : "no",
+        gps.satellites.value(), (unsigned long)packets, oledAddress, oledReady, (unsigned)wifiNetworkCount);
+    }
+  }
+  delay(1);
+}
