@@ -21,9 +21,13 @@ constexpr uint32_t GPS_BAUD = 9600;
 constexpr uint32_t FIX_MAX_AGE_MS = 5000;
 constexpr uint32_t WIFI_RETRY_MS = 15000;
 constexpr uint32_t APRS_RETRY_MS = 30000;
-constexpr uint32_t APRS_HANDSHAKE_MS = 10000;
-// Keep the radio-style position report timing of the recovered tracker.
-constexpr const char* APRS_SERVER = "noam.aprs2.net";
+constexpr uint32_t APRS_HANDSHAKE_MS = 15000;
+constexpr int32_t APRS_CONNECT_TIMEOUT_MS = 5000;
+constexpr uint32_t APRS_SILENCE_MS = 120000;
+constexpr uint8_t APRS_FAILURES_BEFORE_WIFI_RESET = 3;
+// Start with North America, then rotate through the worldwide pool.
+constexpr const char* APRS_SERVERS[] = {"noam.aprs2.net", "rotate.aprs2.net"};
+constexpr size_t APRS_SERVER_COUNT = sizeof(APRS_SERVERS) / sizeof(APRS_SERVERS[0]);
 constexpr uint16_t APRS_PORT = 14580;
 const char* station = APRS_CALLSIGN;
 
@@ -44,7 +48,14 @@ bool oledReady = false;
 uint8_t oledAddress = 0;
 bool verified = false, loginSent = false, sent = false;
 bool connectAttempted = false;
-bool loginRejected = false;
+enum class AprsState { Offline, Connecting, Login, Verified, TcpFailed, Timeout,
+                       LoginRejected, Dropped, TxFailed, ProtocolError, WifiRetry };
+AprsState aprsState = AprsState::Offline;
+size_t aprsServerIndex = 0;
+uint8_t aprsFailures = 0;
+bool wifiWasConnected = false;
+bool aprsSessionOpen = false;
+uint32_t lastAprsRx = 0;
 uint32_t packets = 0, lastBeacon = 0;
 long lastBeaconCourse = -1;
 uint32_t lastWifiRetry = 0, lastConnect = 0, connectedAt = 0;
@@ -97,29 +108,88 @@ void closeAprs() {
   aprs.stop();
   verified = false;
   loginSent = false;
+  aprsSessionOpen = false;
   aprsLine = "";
+}
+
+const char* aprsStatusText() {
+  switch (aprsState) {
+    case AprsState::Connecting:    return "APRS: Connecting";
+    case AprsState::Login:         return "APRS: Login";
+    case AprsState::Verified:      return "APRS: Verified";
+    case AprsState::TcpFailed:     return "APRS: TCP failed";
+    case AprsState::Timeout:       return "APRS: Timeout";
+    case AprsState::LoginRejected: return "APRS: Login rejected";
+    case AprsState::Dropped:       return "APRS: Link lost";
+    case AprsState::TxFailed:      return "APRS: TX failed";
+    case AprsState::ProtocolError: return "APRS: Bad response";
+    case AprsState::WifiRetry:     return "APRS: WiFi retry";
+    default:                       return "APRS: Offline";
+  }
+}
+
+void aprsFailure(AprsState reason, const char* message) {
+  closeAprs();
+  aprsState = reason;
+  logMessage(message);
+  lastConnect = millis();
+  connectAttempted = true;
+  // Invalid credentials are not a network failure; keep retrying without
+  // cycling a healthy WiFi connection.
+  if (reason == AprsState::LoginRejected) {
+    aprsFailures = 0;
+    return;
+  }
+  aprsServerIndex = (aprsServerIndex + 1) % APRS_SERVER_COUNT;
+  if (++aprsFailures >= APRS_FAILURES_BEFORE_WIFI_RESET) {
+    aprsFailures = 0;
+    aprsState = AprsState::WifiRetry;
+    wifiWasConnected = false;
+    connectAttempted = false;
+    logMessage("APRS repeated failures; reconnecting current WiFi");
+    WiFi.disconnect();
+    startWifiAttempt();
+  }
 }
 
 void handleAprsLine() {
   if (!loginSent && aprsLine.startsWith("#")) {
-    aprs.printf("user %s pass %s vers TenstarGPS 1.0\r\n", station, APRS_PASSCODE);
+    aprs.printf("user %s pass %s vers TenstarGPS 1.1\r\n", station, APRS_PASSCODE);
     loginSent = true;
+    aprsState = AprsState::Login;
     logMessage("APRS login sent; awaiting verification");
-  } else if (loginSent && aprsLine.startsWith("# logresp ")) {
-    // Match a complete login identity and the verified token, not 'unverified'.
-    const String prefix = String("# logresp ") + station + " verified";
+  } else if (loginSent && !verified && aprsLine.startsWith("# logresp ")) {
+    // Compare the complete identifier case-insensitively and the exact
+    // verification token, never a substring of "unverified".
+    String response = aprsLine;
+    response.toUpperCase();
+    String prefix = String("# LOGRESP ") + station + " VERIFIED";
+    prefix.toUpperCase();
     const size_t end = prefix.length();
-    verified = aprsLine.startsWith(prefix) &&
-               (aprsLine.length() == end || aprsLine[end] == ',' || aprsLine[end] == ' ');
-    loginRejected = !verified;
-    logMessage(verified ? "APRS login VERIFIED" : "APRS login rejected; reporting disabled");
-    if (!verified) closeAprs();
+    verified = response.startsWith(prefix) &&
+               (response.length() == end || response[end] == ',' || response[end] == ' ');
+    if (verified) {
+      aprsState = AprsState::Verified;
+      aprsFailures = 0;
+      logMessage("APRS login VERIFIED");
+    } else {
+      aprsFailure(AprsState::LoginRejected, "APRS login rejected; reporting disabled");
+    }
   }
 }
 
 void serviceNetwork(uint32_t now) {
   if (WiFi.status() != WL_CONNECTED) {
-    if (aprs.connected() || verified) closeAprs();
+    if (aprsSessionOpen || verified) closeAprs();
+    if (wifiWasConnected) {
+      wifiWasConnected = false;
+      connectAttempted = false;
+      aprsFailures = 0;
+      aprsState = AprsState::WifiRetry;
+      WiFi.disconnect();
+      startWifiAttempt();
+      return;
+    }
     if (now - lastWifiRetry >= WIFI_RETRY_MS) {
       WiFi.disconnect();
       wifiNetworkIndex = (wifiNetworkIndex + 1) % wifiNetworkCount;
@@ -127,37 +197,56 @@ void serviceNetwork(uint32_t now) {
     }
     return;
   }
+  if (!wifiWasConnected) {
+    wifiWasConnected = true;
+    connectAttempted = false;
+    aprsFailures = 0;
+  }
   if (!aprs.connected()) {
-    verified = false;
-    loginSent = false;
+    if (aprsSessionOpen) {
+      aprsFailure(AprsState::Dropped, "APRS socket disconnected");
+      return;
+    }
     if (!connectAttempted || now - lastConnect >= APRS_RETRY_MS) {
       connectAttempted = true;
-      lastConnect = now;
-      loginRejected = false;
+      aprsState = AprsState::Connecting;
       aprsLine = "";
       aprs.setTimeout(100);
-      // Bound TCP connection time; the larger GPS buffer preserves arriving NMEA.
-      if (aprs.connect(APRS_SERVER, APRS_PORT, 1500)) {
+      logMessage(APRS_SERVERS[aprsServerIndex]);
+      // The enlarged UART buffer preserves NMEA during slow TCP attempts.
+      if (aprs.connect(APRS_SERVERS[aprsServerIndex], APRS_PORT, APRS_CONNECT_TIMEOUT_MS)) {
         aprs.setNoDelay(true);
-        connectedAt = millis();
+        aprsSessionOpen = true;
+        connectedAt = lastAprsRx = millis();
         logMessage("APRS TCP connected; awaiting banner");
-      } else logMessage("APRS connection failed; retrying in 30s");
+      } else {
+        aprsFailure(AprsState::TcpFailed, "APRS connection failed; trying alternate server in 30s");
+      }
+      lastConnect = millis();
     }
     return;
   }
   while (aprs.available()) {
     const char c = (char)aprs.read();
+    lastAprsRx = millis();
     if (c == '\n') {
       handleAprsLine();
       aprsLine = "";
+      if (!aprsSessionOpen) break;
     } else if (c != '\r') {
       if (aprsLine.length() < 512) aprsLine += c;
-      else { closeAprs(); break; }
+      else {
+        aprsFailure(AprsState::ProtocolError, "APRS response exceeded line limit");
+        break;
+      }
     }
   }
-  if (aprs.connected() && !verified && millis() - connectedAt >= APRS_HANDSHAKE_MS) {
-    closeAprs();
-    logMessage("APRS verification timeout; reporting disabled");
+  if (aprsSessionOpen && !verified && millis() - connectedAt >= APRS_HANDSHAKE_MS) {
+    aprsFailure(AprsState::Timeout, "APRS verification timeout; trying alternate server");
+  } else if (aprsSessionOpen && verified && millis() - lastAprsRx >= APRS_SILENCE_MS) {
+    // APRS-IS servers send periodic comment/keepalive lines. Recover stale
+    // sockets that may remain apparently connected after losing cell service.
+    aprsFailure(AprsState::Dropped, "APRS connection silent; reconnecting");
   }
 }
 
@@ -190,8 +279,7 @@ void sendPosition(uint32_t now) {
     ++packets;
     logMessage(turnDue ? "TX: turn report written to APRS-IS" : "TX: timed report written to APRS-IS");
   } else {
-    closeAprs();
-    logMessage("TX failed; APRS connection closed");
+    aprsFailure(AprsState::TxFailed, "TX failed; APRS connection closed");
   }
 }
 
@@ -233,8 +321,7 @@ void drawMain(uint32_t now) {
   display.clearDisplay();
   // The OLED's yellow band is fixed to rows 0-15, not software-colored.
   displayRow(0, WiFi.status() == WL_CONNECTED ? "WiFi: Connected" : "WiFi: Connecting");
-  displayRow(8, verified ? "APRS: Verified" : (loginRejected ? "APRS: Login rejected" :
-                  (aprs.connected() ? "APRS: Connecting" : "APRS: Offline")));
+  displayRow(8, aprsStatusText());
   displayRow(18, freshFix() ? "GPS: Fix" : "GPS: No Fix");
   const String sats = gps.satellites.isValid() && gps.satellites.age() < FIX_MAX_AGE_MS
                       ? String(gps.satellites.value()) : "--";
@@ -252,7 +339,7 @@ void drawMain(uint32_t now) {
 
 void setup() {
   Serial.begin(115200);
-  gpsSerial.setRxBufferSize(4096);
+  gpsSerial.setRxBufferSize(8192);
   gpsSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, -1);
   Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN, 100000);
   Wire.setTimeOut(25);
@@ -276,7 +363,7 @@ void loop() {
     if (Serial && Serial.availableForWrite() >= 240) {
       Serial.printf("C3_TRACKER uptime_ms=%lu reset=%d WiFi=%s APRS=%s GPSbytes=%lu valid=%lu bad=%lu fix=%s sats=%lu sent=%lu OLED=0x%02X ready=%d networks=%u\n",
         (unsigned long)now, (int)esp_reset_reason(),
-        WiFi.status() == WL_CONNECTED ? "connected" : "waiting", verified ? "verified" : "waiting",
+        WiFi.status() == WL_CONNECTED ? "connected" : "waiting", aprsStatusText(),
         gps.charsProcessed(), gps.passedChecksum(), gps.failedChecksum(), freshFix() ? "yes" : "no",
         gps.satellites.value(), (unsigned long)packets, oledAddress, oledReady, (unsigned)wifiNetworkCount);
     }
