@@ -7,6 +7,7 @@ USB-powered WiFi APRS-IS tracker with a 0.96-inch SSD1306 display and a snap-fit
 - Sends position reports to APRS-IS over 2.4 GHz WiFi. Services such as APRS.fi can display those reports.
 - Shows WiFi and APRS status in the OLED's yellow top band, with larger GPS, satellite, sent, last-send and next-send information in blue below. The yellow/blue split is a physical display feature.
 - Uses one or two configured WiFi networks, switching attempts every 15 seconds.
+- Optionally supports password-protected local WiFi firmware updates (OTA), with progress on the OLED.
 - Reports every 30 seconds at or below 10 mph and every 10 seconds at or above 60 mph, scaling linearly between those speeds.
 - Also reports after a heading change greater than 10 degrees when moving at least 1 mph with fresh motion data.
 
@@ -51,6 +52,8 @@ Power goes to the **C3 SuperMini USB-C socket**. Disconnect USB before changing 
 7. Open Serial Monitor at 115200 baud and check the OLED. WiFi should connect, APRS should become Verified, and GPS should obtain a fresh fix before reports are sent.
 
 APRS **Verified** means the server accepted the login. **Sent** counts reports fully written to the TCP connection; it is not an acknowledgment from APRS.fi. A GPS fix can exist while WiFi is offline. The tracker waits until both the APRS connection is verified and the GPS fix is fresh before sending.
+
+For wireless updates, set a private `OTA_PASSWORD` of at least 16 characters in `secrets.h`, choose a two-slot OTA partition scheme (such as Minimal SPIFFS), and upload by USB once. See [OTA setup and WiFi network cleanup](docs/Firmware-Setup.md#optional-wifi-firmware-updates-ota). OTA is disabled unless configured. The OTA-enabled firmware requires physical compile/upload validation.
 
 Never publish `secrets.h`, `wifi_extra.h` or binaries compiled with personal credentials. They are excluded by `.gitignore`. The example passcode `-1` is read-only; configure your own passcode to send reports.
 
