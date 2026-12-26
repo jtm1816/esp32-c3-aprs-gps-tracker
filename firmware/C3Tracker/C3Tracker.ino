@@ -7,6 +7,11 @@
 #include <TinyGPSPlus.h>
 #include <esp_system.h>
 #include "secrets.h"
+#ifdef OTA_PASSWORD
+#include <ArduinoOTA.h>
+#include <esp_ota_ops.h>
+static_assert(sizeof(OTA_PASSWORD) >= 17, "Choose an OTA password of at least 16 characters");
+#endif
 #ifndef APRS_CALLSIGN
 #error "Set APRS_CALLSIGN in secrets.h. Start with secrets.example.h."
 #endif
@@ -62,6 +67,13 @@ uint32_t lastWifiRetry = 0, lastConnect = 0, connectedAt = 0;
 uint32_t lastDisplay = 0, lastStatus = 0, lastOledProbe = 0;
 String aprsLine;
 
+#ifdef OTA_PASSWORD
+bool otaConfigured = false;
+bool otaListening = false;
+bool otaUpdating = false;
+uint32_t lastOtaDisplay = 0;
+#endif
+
 void logMessage(const char* message) {
   if (Serial && Serial.availableForWrite() > (int)strlen(message) + 2)
     Serial.println(message);
@@ -99,17 +111,114 @@ String coordinate(double value, bool latitude) {
   return String(buffer);
 }
 
-void startWifiAttempt() {
-  lastWifiRetry = millis();
-  WiFi.begin(wifiNetworks[wifiNetworkIndex].ssid, wifiNetworks[wifiNetworkIndex].password);
-}
-
 void closeAprs() {
   aprs.stop();
   verified = false;
   loginSent = false;
   aprsSessionOpen = false;
   aprsLine = "";
+}
+
+#ifdef OTA_PASSWORD
+void drawOtaScreen(const char* message, unsigned int percent) {
+  if (!oledReady) return;
+  display.clearDisplay();
+  display.setFont(&Org_01);
+  display.setCursor(0, 5);
+  display.print("WiFi: Connected");
+  display.setCursor(0, 13);
+  display.print("OTA: Updating");
+  display.setFont(nullptr);
+  display.setCursor(0, 22);
+  display.print(message);
+  display.setCursor(0, 37);
+  display.print(percent);
+  display.print("%");
+  display.drawRect(0, 50, 128, 10, SSD1306_WHITE);
+  display.fillRect(2, 52, (124 * percent) / 100, 6, SSD1306_WHITE);
+  display.display();
+}
+
+void configureOta() {
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  const esp_partition_t* target = esp_ota_get_next_update_partition(nullptr);
+  if (!running || !target || running->address == target->address) {
+    logMessage("OTA disabled: select a partition scheme with two OTA app slots");
+    return;
+  }
+  ArduinoOTA.setHostname("c3-aprs-tracker");
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+  ArduinoOTA.setPort(3232);
+  ArduinoOTA.setTimeout(5000);
+  ArduinoOTA.onStart([]() {
+    otaUpdating = true;
+    lastOtaDisplay = millis();
+    // OTA transfer runs synchronously in handle(), so APRS and WiFi reconnect
+    // logic cannot interrupt an authenticated upload.
+    closeAprs();
+    aprsState = AprsState::Offline;
+    connectAttempted = false;
+    drawOtaScreen("Updating firmware", 0);
+    logMessage("OTA started");
+  });
+  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+    if (!total) return;
+    const unsigned int percent = (unsigned int)((uint64_t)progress * 100 / total);
+    if (percent >= 100 || millis() - lastOtaDisplay >= 250) {
+      lastOtaDisplay = millis();
+      drawOtaScreen("Updating firmware", min(percent, 100U));
+    }
+  });
+  ArduinoOTA.onEnd([]() {
+    drawOtaScreen("Update complete", 100);
+    logMessage("OTA complete; rebooting");
+    otaUpdating = false;
+  });
+  ArduinoOTA.onError([](ota_error_t error) {
+    if (Serial) Serial.printf("OTA error: %u\n", (unsigned int)error);
+    if (otaUpdating) {
+      otaUpdating = false;
+      connectAttempted = false;
+      // Force a normal status refresh once the upload has failed.
+      lastDisplay = millis() - 1000;
+    }
+  });
+  otaConfigured = true;
+}
+
+void stopOta() {
+  if (otaListening) {
+    ArduinoOTA.end();
+    otaListening = false;
+  }
+}
+
+void serviceOta() {
+  if (!otaConfigured) return;
+  if (WiFi.status() != WL_CONNECTED) {
+    stopOta();
+    return;
+  }
+  if (!otaListening) {
+    ArduinoOTA.begin();
+    otaListening = true;
+    if (Serial) {
+      Serial.print("OTA: c3-aprs-tracker.local, IP ");
+      Serial.println(WiFi.localIP());
+    }
+  }
+  ArduinoOTA.handle();
+}
+#else
+void configureOta() {}
+void stopOta() {}
+void serviceOta() {}
+#endif
+
+void startWifiAttempt() {
+  stopOta();
+  lastWifiRetry = millis();
+  WiFi.begin(wifiNetworks[wifiNetworkIndex].ssid, wifiNetworks[wifiNetworkIndex].password);
 }
 
 const char* aprsStatusText() {
@@ -346,12 +455,15 @@ void setup() {
   tryOled();
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(false);
+  configureOta();
   startWifiAttempt();
 }
 
 void loop() {
   readGps();
+  serviceOta();
   serviceNetwork(millis());
+  serviceOta();
   readGps();
   const uint32_t now = millis();
   sendPosition(now);
