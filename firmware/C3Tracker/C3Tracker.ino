@@ -26,7 +26,7 @@ constexpr uint32_t GPS_BAUD = 9600;
 constexpr uint32_t FIX_MAX_AGE_MS = 5000;
 constexpr uint32_t WIFI_RETRY_MS = 15000;
 constexpr uint32_t APRS_RETRY_MS = 30000;
-constexpr uint32_t APRS_HANDSHAKE_MS = 15000;
+constexpr uint32_t APRS_HANDSHAKE_MS = 30000;
 constexpr int32_t APRS_CONNECT_TIMEOUT_MS = 5000;
 constexpr uint32_t APRS_SILENCE_MS = 120000;
 constexpr uint8_t APRS_FAILURES_BEFORE_WIFI_RESET = 3;
@@ -54,12 +54,13 @@ uint8_t oledAddress = 0;
 bool verified = false, loginSent = false, sent = false;
 bool connectAttempted = false;
 enum class AprsState { Offline, Connecting, Login, Verified, TcpFailed, Timeout,
-                       LoginRejected, Dropped, TxFailed, ProtocolError, WifiRetry };
+                       LoginRejected, Dropped, TxFailed, ProtocolError, WifiRetry, NoReply };
 AprsState aprsState = AprsState::Offline;
 size_t aprsServerIndex = 0;
 uint8_t aprsFailures = 0;
 bool wifiWasConnected = false;
 bool aprsSessionOpen = false;
+bool aprsReceivedBytes = false;
 uint32_t lastAprsRx = 0;
 uint32_t packets = 0, lastBeacon = 0;
 long lastBeaconCourse = -1;
@@ -227,7 +228,8 @@ const char* aprsStatusText() {
     case AprsState::Login:         return "APRS: Login";
     case AprsState::Verified:      return "APRS: Verified";
     case AprsState::TcpFailed:     return "APRS: TCP failed";
-    case AprsState::Timeout:       return "APRS: Timeout";
+    case AprsState::Timeout:       return "APRS: No verify";
+    case AprsState::NoReply:       return "APRS: No reply";
     case AprsState::LoginRejected: return "APRS: Login rejected";
     case AprsState::Dropped:       return "APRS: Link lost";
     case AprsState::TxFailed:      return "APRS: TX failed";
@@ -261,29 +263,44 @@ void aprsFailure(AprsState reason, const char* message) {
   }
 }
 
+bool sendAprsLogin() {
+  // Login immediately after TCP connects. Do not wait indefinitely for a
+  // server banner; some mobile links may delay or lose it.
+  const String login = String("user ") + station + " pass " + APRS_PASSCODE +
+                       " vers TenstarGPS 1.2\r\n";
+  if (aprs.print(login) != login.length()) {
+    aprsFailure(AprsState::TxFailed, "APRS login write failed");
+    return false;
+  }
+  loginSent = true;
+  aprsState = AprsState::Login;
+  connectedAt = millis();
+  logMessage("APRS login sent; waiting for verification");
+  return true;
+}
+
 void handleAprsLine() {
-  if (!loginSent && aprsLine.startsWith("#")) {
-    aprs.printf("user %s pass %s vers TenstarGPS 1.1\r\n", station, APRS_PASSCODE);
-    loginSent = true;
-    aprsState = AprsState::Login;
-    logMessage("APRS login sent; awaiting verification");
-  } else if (loginSent && !verified && aprsLine.startsWith("# logresp ")) {
-    // Compare the complete identifier case-insensitively and the exact
-    // verification token, never a substring of "unverified".
-    String response = aprsLine;
-    response.toUpperCase();
-    String prefix = String("# LOGRESP ") + station + " VERIFIED";
-    prefix.toUpperCase();
-    const size_t end = prefix.length();
-    verified = response.startsWith(prefix) &&
-               (response.length() == end || response[end] == ',' || response[end] == ' ');
-    if (verified) {
-      aprsState = AprsState::Verified;
-      aprsFailures = 0;
-      logMessage("APRS login VERIFIED");
-    } else {
-      aprsFailure(AprsState::LoginRejected, "APRS login rejected; reporting disabled");
-    }
+  if (!loginSent || verified) return;
+  String response = aprsLine;
+  response.trim();
+  response.toUpperCase();
+  if (!response.startsWith("# LOGRESP ")) {
+    if (response.startsWith("#")) logMessage("APRS server greeting received");
+    return;
+  }
+  // Compare the complete login identity and exact token; never accept
+  // "unverified" or a response intended for a different callsign.
+  String prefix = String("# LOGRESP ") + station + " VERIFIED";
+  prefix.toUpperCase();
+  const size_t end = prefix.length();
+  verified = response.startsWith(prefix) &&
+             (response.length() == end || response[end] == ',' || response[end] == ' ');
+  if (verified) {
+    aprsState = AprsState::Verified;
+    aprsFailures = 0;
+    logMessage("APRS login VERIFIED");
+  } else {
+    aprsFailure(AprsState::LoginRejected, "APRS login rejected; reporting disabled");
   }
 }
 
@@ -320,14 +337,16 @@ void serviceNetwork(uint32_t now) {
       connectAttempted = true;
       aprsState = AprsState::Connecting;
       aprsLine = "";
-      aprs.setTimeout(100);
+      aprs.setTimeout(APRS_CONNECT_TIMEOUT_MS);
       logMessage(APRS_SERVERS[aprsServerIndex]);
       // The enlarged UART buffer preserves NMEA during slow TCP attempts.
       if (aprs.connect(APRS_SERVERS[aprsServerIndex], APRS_PORT, APRS_CONNECT_TIMEOUT_MS)) {
         aprs.setNoDelay(true);
         aprsSessionOpen = true;
         connectedAt = lastAprsRx = millis();
-        logMessage("APRS TCP connected; awaiting banner");
+        aprsReceivedBytes = false;
+        logMessage("APRS TCP connected; sending login");
+        sendAprsLogin();
       } else {
         aprsFailure(AprsState::TcpFailed, "APRS connection failed; trying alternate server in 30s");
       }
@@ -336,7 +355,10 @@ void serviceNetwork(uint32_t now) {
     return;
   }
   while (aprs.available()) {
-    const char c = (char)aprs.read();
+    const int value = aprs.read();
+    if (value < 0) break;
+    const char c = (char)value;
+    aprsReceivedBytes = true;
     lastAprsRx = millis();
     if (c == '\n') {
       handleAprsLine();
@@ -351,7 +373,11 @@ void serviceNetwork(uint32_t now) {
     }
   }
   if (aprsSessionOpen && !verified && millis() - connectedAt >= APRS_HANDSHAKE_MS) {
-    aprsFailure(AprsState::Timeout, "APRS verification timeout; trying alternate server");
+    if (aprsReceivedBytes) {
+      aprsFailure(AprsState::Timeout, "APRS received data but no verification; trying alternate server");
+    } else {
+      aprsFailure(AprsState::NoReply, "APRS received no bytes after login; trying alternate server");
+    }
   } else if (aprsSessionOpen && verified && millis() - lastAprsRx >= APRS_SILENCE_MS) {
     // APRS-IS servers send periodic comment/keepalive lines. Recover stale
     // sockets that may remain apparently connected after losing cell service.
